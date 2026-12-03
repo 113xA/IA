@@ -2,7 +2,7 @@ import pickle
 import torch
 import pandas as pd
 
-from data import state_to_tensor
+from data import ACTIONS, state_to_tensor
 from architecture import PacmanNetwork
 
 
@@ -34,7 +34,9 @@ class SubmissionWriter:
         actions = []
         for state in self.test_set:
             x = state_to_tensor(state).unsqueeze(0)
-            # Your code here
+            with torch.no_grad():
+                index = self.model(x).argmax(dim=1).item()
+            actions.append(ACTIONS[index])
         return actions
 
     def write_csv(self, actions, file_name="submission"):
