@@ -7,26 +7,33 @@ What the data looks like (checked on ``pacman_dataset.pkl``):
 * The expert never plays ``Stop``; there are no capsules and no scared
   ghosts. Only the four moves are therefore modelled.
 * The expert behaves like a short adversarial search: the "first best
-  move of a 3-move minimax" (see ``Lookahead``) matches 99.8% of its
+  move of a 3-move minimax" (see ``Lookahead``) matches 99.84% of its
   decisions. ``train.py`` prints this check (``expert_analysis``).
 
-A GameState is turned into one flat float tensor of ``INPUT_SIZE``
-values, made of three consecutive blocks (``split_input`` cuts it):
+A GameState is turned into one flat float tensor made of consecutive
+blocks (``split_input`` cuts it):
 
-1. Maze channels, ``N_CHANNELS x GRID_W x GRID_H``: walls, food, Pacman,
-   ghosts, Pacman maze distance, ghost maze distance, ghost reach time
-   and four ghost-heading maps. They feed the optional convolutional
-   branch of the network, which the ablation study (train.py) found
-   unnecessary; they are kept so that the study can be re-run.
-2. Per-move features, ``N_ACTIONS x N_ACTION_FEATURES`` (order North,
+1. Per-move features, ``N_ACTIONS x N_ACTION_FEATURES`` (order North,
    South, East, West). Column 0 is the legal-move mask. Then come
    ``N_HAND_FEATURES`` hand-made features (food gain, ghost risk, ...)
    and ``N_SEARCH_FEATURES`` lookahead features per search depth.
-3. ``N_GLOBAL_FEATURES`` features about the whole state.
+2. ``N_GLOBAL_FEATURES`` features about the whole state: hand-made ones
+   (``GLOBAL_HAND_COLUMNS``) then lookahead ones
+   (``GLOBAL_SEARCH_COLUMNS``).
+3. Only with ``with_grid=True``: maze channels, ``N_CHANNELS x GRID_W
+   x GRID_H`` (walls, food, Pacman, ghosts, Pacman maze distance, ghost
+   maze distance, ghost reach time, four ghost-heading maps). They feed
+   the optional CNN branch of the network, used only by the ablation
+   study (train.py), which found it unnecessary. The final model reads
+   the ``INPUT_SIZE`` values of blocks 1 and 2.
 
 Distances are maze distances (BFS through the corridors) unless the
 feature name says Manhattan: walls make straight-line distances
 misleading in Pacman.
+
+Out of scope (absent from the data): capsules and scared ghosts. They
+cause no crash, but a scared ghost is still treated as dangerous and
+its half-step positions are rounded down.
 """
 
 import pickle
@@ -59,21 +66,30 @@ PACMAN_CHANNEL = 2
 # Lookahead depths. Depths 1 and 2 add context; depth 3 is the one that
 # matches the expert (``expert_analysis`` in train.py).
 SEARCH_DEPTHS = (1, 2, 3)
+DEEPEST = SEARCH_DEPTHS[-1]
 N_SEARCH_FEATURES = 5
 # Inside one depth block: regret, is best, is first best, loses, wins.
+REGRET_OFFSET = 0
+IS_BEST_OFFSET = 1
 FIRST_BEST_OFFSET = 2
 LOSES_OFFSET = 3
+WINS_OFFSET = 4
 
 N_HAND_FEATURES = 26
 HAND_COLUMNS = slice(1, 1 + N_HAND_FEATURES)
 SEARCH_COLUMNS = slice(1 + N_HAND_FEATURES, None)
 N_ACTION_FEATURES = 1 + N_HAND_FEATURES \
     + N_SEARCH_FEATURES * len(SEARCH_DEPTHS)
-N_GLOBAL_FEATURES = 10
 
-GRID_SIZE = N_CHANNELS * GRID_W * GRID_H
+# Global features: 8 hand-made ones, then 2 from the deepest lookahead.
+N_GLOBAL_FEATURES = 10
+GLOBAL_HAND_COLUMNS = slice(0, 8)
+GLOBAL_SEARCH_COLUMNS = slice(8, 10)
+
 ACTION_SIZE = N_ACTIONS * N_ACTION_FEATURES
-INPUT_SIZE = GRID_SIZE + ACTION_SIZE + N_GLOBAL_FEATURES
+INPUT_SIZE = ACTION_SIZE + N_GLOBAL_FEATURES
+GRID_SIZE = N_CHANNELS * GRID_W * GRID_H
+GRID_INPUT_SIZE = INPUT_SIZE + GRID_SIZE
 
 # Scale for distances; value used for walls and unreachable cells.
 DIST_SCALE = 30.0
@@ -151,10 +167,21 @@ def bfs_distances(walls, walls_key, sources):
     return _DISTANCES.put(key, dist)
 
 
+def open_moves(walls, x, y):
+    """Indices of the moves from (x, y) that do not hit a wall.
+
+    Cells outside the maze count as walls, so mazes without an outer
+    wall are handled too.
+    """
+    width, height = walls.shape
+    return [i for i, (dx, dy) in enumerate(ACTION_VECTORS)
+            if 0 <= x + dx < width and 0 <= y + dy < height
+            and not walls[x + dx, y + dy]]
+
+
 def _ghost_moves(walls, x, y, heading):
     """Legal ghost moves: never stop, never turn around unless forced."""
-    moves = [i for i, (dx, dy) in enumerate(ACTION_VECTORS)
-             if not walls[x + dx, y + dy]]
+    moves = open_moves(walls, x, y)
     if heading >= 0 and len(moves) > 1:
         moves = [i for i in moves if i != REVERSE_INDEX[heading]]
     return moves
@@ -251,13 +278,13 @@ class Lookahead:
         self.walls_key = walls_key
         width, height = walls.shape
         self.neighbours = {}
-        for x in range(1, width - 1):
-            for y in range(1, height - 1):
+        for x in range(width):
+            for y in range(height):
                 if not walls[x, y]:
                     self.neighbours[(x, y)] = [
-                        (i, (x + dx, y + dy))
-                        for i, (dx, dy) in enumerate(ACTION_VECTORS)
-                        if not walls[x + dx, y + dy]]
+                        (i, (x + ACTION_VECTORS[i][0],
+                             y + ACTION_VECTORS[i][1]))
+                        for i in open_moves(walls, x, y)]
 
     def _food_distance(self, cell, food):
         """Maze distance from ``cell`` to the nearest cell of ``food``."""
@@ -331,7 +358,7 @@ class Lookahead:
             food: frozenset of food cells.
             depth: number of Pacman moves searched.
         """
-        values: list = [None] * N_ACTIONS
+        values = [None] * N_ACTIONS
         for i, cell in self.neighbours[pacman]:
             values[i] = self._pacman_move(
                 cell, tuple(ghosts), food, 0, depth,
@@ -399,8 +426,9 @@ def _hand_features(walls, walls_key, food, food_cells, ghosts, headings,
     """Hand-made features of each move (N_ACTIONS x N_HAND_FEATURES).
 
     * Food: does the move eat, how close does it bring Pacman to food,
-      how much food lies nearby (raw count and a 1/distance weighted
-      sum that favours big clusters).
+      how much food lies nearby (counts within 3 and 8 steps, and the
+      mean of 1 / (distance + 1) over the food, which favours big
+      clusters).
     * Ghost danger with maze distances: distance from the nearest and
       the farthest ghost to the new cell (ghosts move right after
       Pacman: 0 means walking into a ghost, 1 means a ghost can catch
@@ -413,17 +441,15 @@ def _hand_features(walls, walls_key, food, food_cells, ghosts, headings,
     * The move itself: number of exits of the new cell, U-turn, going
       straight on.
     """
-    width, height = walls.shape
     feats = np.zeros((N_ACTIONS, N_HAND_FEATURES), dtype=np.float32)
     n_food = max(len(food_cells), 1)
     free = max(int((~walls).sum()), 1)
     reverse = Directions.REVERSE.get(direction, Directions.STOP)
     food_idx = tuple(np.array(food_cells, dtype=int).reshape(-1, 2).T)
 
-    for i, (dx, dy) in enumerate(ACTION_VECTORS):
-        nx, ny = pacman[0] + dx, pacman[1] + dy
-        if not (0 <= nx < width and 0 <= ny < height) or walls[nx, ny]:
-            continue
+    for i in open_moves(walls, *pacman):
+        nx, ny = pacman[0] + ACTION_VECTORS[i][0], \
+            pacman[1] + ACTION_VECTORS[i][1]
         new = (nx, ny)
         dist = bfs_distances(walls, walls_key, (new,)).astype(np.int32)
 
@@ -462,7 +488,7 @@ def _hand_features(walls, walls_key, food, food_cells, ghosts, headings,
             float(np.clip(nearest - food_dist_now, -1, 1)),
             (food_d <= 3).sum() / n_food,
             (food_d <= 8).sum() / n_food,
-            (1.0 / (food_d + 1.0)).sum(),
+            (1.0 / (food_d + 1.0)).sum() / n_food,  # in [0, 1]
             _scaled(g_min),
             _scaled(g_max),
             float(g_min == 0),                      # walks into a ghost
@@ -481,23 +507,24 @@ def _hand_features(walls, walls_key, food, food_cells, ghosts, headings,
                     else UNREACHABLE),
             float(any(c == new for c in steps)),    # greedy ghost lands
             _scaled(after),
-            sum(not walls[nx + a, ny + b] for a, b in ACTION_VECTORS) / 4.0,
+            len(open_moves(walls, nx, ny)) / 4.0,  # exits of new cell
             float(ACTIONS[i] == reverse),           # U-turn
             float(ACTIONS[i] == direction),         # goes straight on
         ]
     return feats
 
 
-def state_to_tensor(state):
+def state_to_tensor(state, with_grid=False):
     """Build the input of the network from a GameState.
 
     Arguments:
         state: a GameState object
+        with_grid: also append the maze channels (CNN ablation only).
 
     Returns:
-        A float tensor of ``INPUT_SIZE`` values: the maze channels, the
-        per-move features and the global features, flattened and
-        concatenated (see the module docstring and ``split_input``).
+        A float tensor: the per-move features and the global features
+        (``INPUT_SIZE`` values), then the maze channels if ``with_grid``
+        (``GRID_INPUT_SIZE`` values in total). See ``split_input``.
     """
     walls = np.array(state.getWalls().data, dtype=bool)
     walls_key = walls.tobytes()
@@ -524,29 +551,9 @@ def state_to_tensor(state):
         if food_cells else 0
     ghost_dist_now = int(ghost_field[pacman])
 
-    # 1. Maze channels.
-    pac_map = np.zeros(walls.shape, dtype=np.float32)
-    pac_map[pacman] = 1.0
-    ghost_map = np.zeros(walls.shape, dtype=np.float32)
-    heading_maps = np.zeros((N_ACTIONS,) + walls.shape, dtype=np.float32)
-    for g, h in zip(ghosts, headings):
-        ghost_map[g] += 1.0
-        if h >= 0:
-            heading_maps[h][g] += 1.0
-    origin = _window_origin(walls.shape, pacman)
-    grid = np.stack([
-        _window(walls.astype(np.float32), origin, fill=1.0),
-        _window(food.astype(np.float32), origin),
-        _window(pac_map, origin),
-        _window(ghost_map, origin),
-        _window(_scaled(pac_dist), origin, fill=2.0),
-        _window(_scaled(ghost_field), origin, fill=2.0),
-        _window(_scaled(time_field), origin, fill=2.0),
-    ] + [_window(m, origin) for m in heading_maps])
-
-    # 2. Per-move features: legal mask, hand-made, lookahead.
-    legal = np.array([[not walls[pacman[0] + dx, pacman[1] + dy]]
-                      for dx, dy in ACTION_VECTORS], dtype=np.float32)
+    # 1. Per-move features: legal mask, hand-made, lookahead.
+    legal = np.zeros((N_ACTIONS, 1), dtype=np.float32)
+    legal[open_moves(walls, *pacman)] = 1.0
     hand = _hand_features(
         walls, walls_key, food, food_cells, ghosts, headings, ghost_field,
         ghost_times, time_field, pacman, direction, food_dist_now,
@@ -562,7 +569,7 @@ def state_to_tensor(state):
     actions = np.concatenate([legal, hand] + search_feats, axis=1)
     deepest = search_feats[-1]
 
-    # 3. Global features.
+    # 2. Global features (hand-made, then lookahead).
     glob = np.array([
         len(ghosts) / 2.0,
         len(food_cells) / 10.0,
@@ -572,52 +579,83 @@ def state_to_tensor(state):
         legal.sum() / 4.0,
         _scaled(int(time_field[pacman])),
         float(time_field[pacman] <= 2),
-        deepest[:, 1].sum() / 4.0,              # number of best moves
+        deepest[:, IS_BEST_OFFSET].sum() / 4.0,     # number of best moves
         float(deepest[:, LOSES_OFFSET].sum() == legal.sum()),  # all lose
     ], dtype=np.float32)
 
-    return torch.from_numpy(np.concatenate(
-        [grid.ravel(), actions.ravel(), glob]).astype(np.float32))
+    blocks = [actions.ravel(), glob]
+    if with_grid:
+        blocks.append(_maze_channels(
+            walls, food, pacman, ghosts, headings, pac_dist, ghost_field,
+            time_field).ravel())
+    return torch.from_numpy(np.concatenate(blocks).astype(np.float32))
+
+
+def _maze_channels(walls, food, pacman, ghosts, headings, pac_dist,
+                   ghost_field, time_field):
+    """Maze channels (N_CHANNELS x GRID_W x GRID_H) for the CNN branch."""
+    pac_map = np.zeros(walls.shape, dtype=np.float32)
+    pac_map[pacman] = 1.0
+    ghost_map = np.zeros(walls.shape, dtype=np.float32)
+    heading_maps = np.zeros((N_ACTIONS,) + walls.shape, dtype=np.float32)
+    for g, h in zip(ghosts, headings):
+        ghost_map[g] += 1.0
+        if h >= 0:
+            heading_maps[h][g] += 1.0
+    origin = _window_origin(walls.shape, pacman)
+    return np.stack([
+        _window(walls.astype(np.float32), origin, fill=1.0),
+        _window(food.astype(np.float32), origin),
+        _window(pac_map, origin),
+        _window(ghost_map, origin),
+        _window(_scaled(pac_dist), origin, fill=2.0),
+        _window(_scaled(ghost_field), origin, fill=2.0),
+        _window(_scaled(time_field), origin, fill=2.0),
+    ] + [_window(m, origin) for m in heading_maps])
 
 
 def split_input(x):
-    """Split a batch of flat inputs into its three blocks.
+    """Split a batch of flat inputs into its blocks.
 
     Returns:
-        grid: (B, N_CHANNELS, GRID_W, GRID_H) maze channels,
         acts: (B, N_ACTIONS, N_ACTION_FEATURES) per-move features,
-        glob: (B, N_GLOBAL_FEATURES) global features.
+        glob: (B, N_GLOBAL_FEATURES) global features,
+        grid: (B, N_CHANNELS, GRID_W, GRID_H) maze channels, or None
+            when the inputs were built without them.
     """
-    grid = x[:, :GRID_SIZE].view(-1, N_CHANNELS, GRID_W, GRID_H)
-    acts = x[:, GRID_SIZE:GRID_SIZE + ACTION_SIZE].view(
-        -1, N_ACTIONS, N_ACTION_FEATURES)
-    glob = x[:, GRID_SIZE + ACTION_SIZE:]
-    return grid, acts, glob
+    acts = x[:, :ACTION_SIZE].reshape(-1, N_ACTIONS, N_ACTION_FEATURES)
+    glob = x[:, ACTION_SIZE:INPUT_SIZE]
+    grid = None
+    if x.shape[1] == GRID_INPUT_SIZE:
+        grid = x[:, INPUT_SIZE:].reshape(-1, N_CHANNELS, GRID_W, GRID_H)
+    return acts, glob, grid
 
 
 def legal_mask(x):
     """(B, N_ACTIONS) boolean mask of the legal moves of a batch."""
-    return split_input(x)[1][:, :, 0] > 0.5
+    return split_input(x)[0][:, :, 0] > 0.5
 
 
 class PacmanDataset(Dataset):
     """Expert (state, move) pairs turned into tensors.
 
     Attributes:
-        inputs: (N, INPUT_SIZE) float tensor (see ``state_to_tensor``).
+        inputs: (N, INPUT_SIZE) float tensor (see ``state_to_tensor``),
+            or (N, GRID_INPUT_SIZE) with the maze channels.
         actions: (N,) long tensor of move indices in ``ACTIONS`` order.
         groups: (N,) long tensor, the maze id of every sample, used to
             validate on mazes never seen during training (as on the
             leaderboard test set).
     """
 
-    def __init__(self, path):
+    def __init__(self, path, with_grid=False):
         """
         Load and transform the pickled dataset into a format suitable
         for training your architecture.
 
         Arguments:
             path: The file path to the pickled dataset.
+            with_grid: also build the maze channels (CNN ablation).
         """
         # The pickle is the course-provided dataset (trusted source).
         with open(path, "rb") as f:
@@ -626,7 +664,7 @@ class PacmanDataset(Dataset):
         maze_ids = {}
         inputs, actions, groups = [], [], []
         for s, a in data:
-            inputs.append(state_to_tensor(s))
+            inputs.append(state_to_tensor(s, with_grid))
             actions.append(ACTION_TO_INDEX[a])
             key = np.array(s.getWalls().data, dtype=bool).tobytes()
             groups.append(maze_ids.setdefault(key, len(maze_ids)))

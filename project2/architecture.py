@@ -9,8 +9,8 @@ direction.
 * Move encoder: a shared MLP encodes the per-move features (legal flag,
   hand-made food/ghost features and lookahead values, see data.py).
 * Maze branch (optional, ``use_grid``): a residual CNN with dilated
-  convolutions (receptive field covering most of the maze) turns the
-  maze channels into one embedding per cell. The embedding of the cell
+  convolutions (receptive field of 23 x 23 cells) turns the maze
+  channels into one embedding per cell. The embedding of the cell
   each move leads to is added to that move's token, and the pooled maze
   embedding goes into the context vector.
 * Context: the global features (and the pooled maze embedding) are
@@ -63,8 +63,10 @@ class ConvBlock(nn.Module):
 class MazeEncoder(nn.Module):
     """CNN giving one embedding per maze cell.
 
-    With dilations 1, 2 and 4 the receptive field of a cell is 29 cells
-    wide, enough to see across a 20 x 10 maze.
+    The stem (3x3) and the blocks (dilations 1, 2, 4, each followed by a
+    3x3 conv) give a receptive field of 1 + 2 + 4 + 6 + 10 = 23 cells:
+    every cell sees the whole height of a 20 x 10 maze and more than
+    half of its width; the pooled embedding adds global context.
     """
 
     def __init__(self, channels):
@@ -84,7 +86,7 @@ class MazeEncoder(nn.Module):
         """Return the cell embeddings next to Pacman and pooled ones.
 
         Arguments:
-            grid: (B, N_CHANNELS, W, H) maze channels.
+            grid: (B, N_CHANNELS, GRID_W, GRID_H) maze channels.
 
         Returns:
             neighbours: (B, N_ACTIONS, C), embedding of the cell each
@@ -162,14 +164,19 @@ class PacmanNetwork(nn.Module):
         """Return (B, N_ACTIONS) logits; illegal moves get MASK_VALUE.
 
         Arguments:
-            x: (B, INPUT_SIZE) batch of flat inputs (data.state_to_tensor).
+            x: (B, INPUT_SIZE) batch of flat inputs from
+                data.state_to_tensor, or (B, GRID_INPUT_SIZE) with the
+                maze channels when ``use_grid`` is set.
         """
-        grid, acts, glob = split_input(x)
+        acts, glob, grid = split_input(x)
         legal = legal_mask(x)
 
         tokens = self.move_encoder(acts) + self.direction_embedding
         context = glob
         if self.use_grid:
+            if grid is None:
+                raise ValueError("use_grid needs inputs built with "
+                                 "state_to_tensor(state, with_grid=True)")
             neighbours, pooled = self.maze(grid)
             tokens = tokens + self.cell_proj(neighbours)
             context = torch.cat([glob, pooled], dim=1)
@@ -200,6 +207,6 @@ class LinearPolicy(nn.Module):
 
     def forward(self, x):
         """Return (B, N_ACTIONS) logits; illegal moves get MASK_VALUE."""
-        _, acts, _ = split_input(x)
+        acts, _, _ = split_input(x)
         logits = self.score(acts).squeeze(-1) + self.direction_bias
         return logits.masked_fill(~legal_mask(x), MASK_VALUE)

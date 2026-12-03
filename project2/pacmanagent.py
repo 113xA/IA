@@ -4,36 +4,37 @@ import torch
 
 from pacman_module.game import Agent, Directions
 
-from data import (ACTIONS, LOSES_OFFSET, search_column, split_input,
-                  state_to_tensor)
+from data import (ACTIONS, DEEPEST, LOSES_OFFSET, search_column,
+                  split_input, state_to_tensor)
 
 
 class PacmanAgent(Agent):
-    """Agent that plays the network's most probable move, with a veto.
+    """Agent that plays the network's most probable legal move.
 
     Decision rule:
 
     1. The network scores the four moves; illegal moves are masked by the
        network and checked again against the game's legal moves, so the
        agent can never crash the game.
-    2. Safety veto (``safe=True``): if the preferred move is marked by
-       the depth-3 lookahead as a sure loss while another legal move is
-       not, the best-scored move that does not surely lose is played.
+    2. Optional safety veto (``safe=True``, off by default): if the
+       preferred move is marked by the depth-3 lookahead as a sure loss
+       while another legal move is not, the best-scored move that does
+       not surely lose is played instead.
 
-    The veto trades a little imitation fidelity for safety. The expert
-    itself sometimes plays a move the lookahead marks as lost (``python
-    train.py`` prints how often), mostly when every move loses, where
-    the veto does nothing. With the saved model, the veto changes 19 of
-    the 30611 training decisions (imitation accuracy 99.97% -> 99.91%)
-    and none of the 3133 test decisions. The leaderboard predictions do
-    not use the veto (write_submission.py takes the plain network
-    output), since they are scored on imitation accuracy only.
+    Why the veto is off: the goal is to imitate the expert, and the
+    expert deliberately plays some moves the worst-case search calls
+    lost (the real ghosts are not worst-case; see ``expert_analysis`` in
+    train.py). With the saved model the veto changes 21 of the 30611
+    training decisions, all of which were correct (imitation accuracy
+    99.98% -> 99.92%), and none of the 3133 test decisions. Over 100
+    test-maze games (``python train.py --games``) it changes no outcome.
+    So it only costs fidelity, with no measured gain in play.
 
     The expert never stops, so ``Stop`` is only returned when no move is
     legal.
     """
 
-    def __init__(self, model, safe=True):
+    def __init__(self, model, safe=False):
         """
         Initialize the neural network Pacman agent.
 
@@ -65,8 +66,8 @@ class PacmanAgent(Agent):
             return Directions.STOP
 
         if self.safe:
-            _, acts, _ = split_input(x)
-            loses = acts[0, :, search_column(3, LOSES_OFFSET)] > 0.5
+            acts, _, _ = split_input(x)
+            loses = acts[0, :, search_column(DEEPEST, LOSES_OFFSET)] > 0.5
             surviving = [i for i in ranked if not loses[i]]
             if surviving:
                 return ACTIONS[surviving[0]]
