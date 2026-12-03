@@ -15,8 +15,10 @@ direction.
   embedding goes into the context vector.
 * Context: the global features (and the pooled maze embedding) are
   encoded once and added to every token, together with a learned
-  embedding of each direction. The direction embedding lets the network
-  reproduce the expert's North > South > East > West tie-breaking.
+  embedding of each direction (``use_direction``), i.e. a per-direction
+  bias. It was meant for the expert's North > South > East > West
+  tie-breaking, but the "first best move" lookahead feature already
+  encodes that order, and the ablation finds no measurable effect.
 * Move mixer (optional, ``use_mixer``): self-attention over the legal
   move tokens, because a move is only good or bad compared with the
   other moves (e.g. "the only move that does not lose").
@@ -116,11 +118,14 @@ class PacmanNetwork(nn.Module):
         use_grid: add the CNN maze branch (ablation only).
         use_mixer: add self-attention between the move tokens (ablation
             only).
+        use_direction: learn the per-direction embedding (False keeps
+            it at zero, for the ablation).
         conv_channels, d_model, n_heads, n_layers, dropout: sizes.
     """
 
-    def __init__(self, use_grid=False, use_mixer=False, conv_channels=32,
-                 d_model=64, n_heads=4, n_layers=2, dropout=0.1):
+    def __init__(self, use_grid=False, use_mixer=False, use_direction=True,
+                 conv_channels=32, d_model=64, n_heads=4, n_layers=2,
+                 dropout=0.1):
         super().__init__()
         self.use_grid = use_grid
         self.use_mixer = use_mixer
@@ -140,8 +145,12 @@ class PacmanNetwork(nn.Module):
             nn.GELU(),
             nn.Linear(d_model, d_model),
         )
-        self.direction_embedding = nn.Parameter(
-            torch.zeros(N_ACTIONS, d_model))
+        if use_direction:
+            self.direction_embedding = nn.Parameter(
+                torch.zeros(N_ACTIONS, d_model))
+        else:
+            self.register_buffer("direction_embedding",
+                                 torch.zeros(N_ACTIONS, d_model))
         self.token_norm = nn.LayerNorm(d_model)
 
         if use_mixer:

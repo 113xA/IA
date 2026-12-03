@@ -63,12 +63,14 @@ GRID_H = 10
 N_CHANNELS = 11
 PACMAN_CHANNEL = 2
 
-# Lookahead depths. Depths 1 and 2 add context; depth 3 is the one that
-# matches the expert (``expert_analysis`` in train.py).
+# Lookahead depths. Depth 3 is the one that matches the expert; depths
+# 1 and 2 are used by ``expert_analysis`` in train.py to show it, and
+# add no measurable accuracy as features (``--cv``).
 SEARCH_DEPTHS = (1, 2, 3)
 DEEPEST = SEARCH_DEPTHS[-1]
 N_SEARCH_FEATURES = 5
-# Inside one depth block: regret, is best, is first best, loses, wins.
+# Inside one depth block: minus the regret, is best, is first best,
+# loses, wins (see ``_search_features``).
 REGRET_OFFSET = 0
 IS_BEST_OFFSET = 1
 FIRST_BEST_OFFSET = 2
@@ -128,7 +130,9 @@ class LRUCache:
         return value
 
 
-_DISTANCES = LRUCache(50000)    # int16 maps of 20 x 10 cells: ~20 MB max
+# int16 maps of 20 x 10 cells: array payload ~20 MB at most (keys and
+# numpy overhead add several times that).
+_DISTANCES = LRUCache(50000)
 _LOOKAHEADS = LRUCache(2000)    # one search object per maze
 
 
@@ -369,8 +373,9 @@ class Lookahead:
 def _search_features(values):
     """Turn the minimax values of the moves into features.
 
-    For each move: its regret (gap to the best move, in units of one
-    food, capped at 3), whether it is a best move, whether it is the
+    For each move: minus its regret (the gap to the best move, in units
+    of one food, floored at -3, so 0 for a best move), whether it is a
+    best move, whether it is the
     first best move in the North/South/East/West order, and whether it
     surely loses or wins within the horizon.
     """

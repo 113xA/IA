@@ -14,8 +14,13 @@ Evaluation strategy:
 * Baseline. Every model is compared with the plain rule "play the first
   best move of the depth-3 lookahead" (``rule_predictions``), to check
   that the network learns more than this single feature.
-* The number reported is the accuracy after the last epoch, i.e. of the
-  model that is actually saved; no checkpoint is picked on validation.
+* The number reported is the accuracy after the last epoch, with the
+  same schedule as the saved model (which is then retrained on all the
+  mazes); no checkpoint is picked on validation.
+* Caveat: the settings and the architecture were chosen on the same 5
+  folds that are reported below, so the reported accuracies are
+  slightly optimistic; the differences between the best variants are
+  within one standard deviation anyway.
 * Game level (``evaluate_games``): imitation accuracy says nothing about
   how the agent plays, so the agent also plays games on mazes of the
   test set (never seen in training), with and without its safety veto.
@@ -45,6 +50,8 @@ Results of ``--cv`` (5 folds grouped by maze, 30611 states, accuracy in
     move tokens + mixer + CNN               99.94 +- 0.05   118 s
     MLP, hand-made features only            90.73 +- 0.74     6 s
     MLP, lookahead features only            99.84 +- 0.08     6 s
+    MLP, no depth-1/2 lookahead features    99.96 +- 0.03     6 s
+    MLP, no direction embedding             99.96 +- 0.03     6 s
     MLP, label smoothing 0                  99.94 +- 0.05     6 s
     MLP, label smoothing 0.1                99.96 +- 0.03     6 s
     MLP, 10 epochs                          99.94 +- 0.04     3 s
@@ -62,6 +69,10 @@ What it shows:
   the rule's accuracy; hand-made features alone give 90.7%. Together,
   the hand-made features let the network recognise the states where
   the expert departs from the worst-case search.
+* Depth-1/2 lookahead features and the direction embedding have no
+  measurable effect. They are kept: the shallow depths are used by
+  ``expert_analysis`` (they show why depth 3 is the right horizon), and
+  both are cheap.
 * A linear policy (98.0%) is worse than the rule: the features must be
   combined non-linearly.
 * The attention mixer and the CNN maze branch do not improve accuracy
@@ -74,18 +85,19 @@ What it shows:
   smoothing are slightly worse, 40 epochs or smoothing 0.1 are not
   better.
 
-Results of ``--games`` (100 games from test-set states, unseen mazes,
-SmartyGhost + GreedyGhost)::
+Results of ``--games`` (100 games, each from a copy of a random
+test-set state: unseen maze, usually mid-game; SmartyGhost +
+GreedyGhost; median game length 14 moves)::
 
-    network          45 wins, 55 losses, mean score -40.8
-    network + veto   45 wins, 55 losses, mean score -40.8
-    depth-3 rule     45 wins, 55 losses, mean score -40.8
+    network          42 wins, 58 losses, mean score gained -75.6
+    network + veto   42 wins, 58 losses, mean score gained -75.7
+    depth-3 rule     42 wins, 58 losses, mean score gained -75.7
 
-The three agents play the same games: the network plays like the
+The three agents have the same outcomes: the network plays like the
 search it imitates, and the safety veto of ``PacmanAgent`` never
-changes an outcome, so it is off by default. Many losses come from the
-starting states, which are mid-game positions often with a ghost next
-to Pacman. From the start of ``test_layout`` the agent wins (run.py).
+changes an outcome, so it is off by default. These games are hard
+(adversarial SmartyGhost, positions taken in the middle of a game);
+from the start of ``test_layout`` the agent wins (run.py).
 """
 
 import argparse
@@ -101,13 +113,11 @@ from torch.utils.data import DataLoader, TensorDataset
 from architecture import LinearPolicy, PacmanNetwork
 from data import (ACTIONS, DEEPEST, FIRST_BEST_OFFSET, GLOBAL_HAND_COLUMNS,
                   GLOBAL_SEARCH_COLUMNS, HAND_COLUMNS, INPUT_SIZE,
-                  IS_BEST_OFFSET, LOSES_OFFSET, SEARCH_COLUMNS,
-                  SEARCH_DEPTHS, PacmanDataset, legal_mask, search_column,
-                  split_input, state_to_tensor)
+                  IS_BEST_OFFSET, LOSES_OFFSET, N_SEARCH_FEATURES,
+                  SEARCH_COLUMNS, SEARCH_DEPTHS, PacmanDataset, legal_mask,
+                  search_column, split_input, state_to_tensor)
 from pacman_module.game import Agent
 from pacman_module.ghostAgents import GreedyGhost, SmartyGhost
-from pacman_module.layout import Layout
-from pacman_module.pacman import GameState
 from pacmanagent import PacmanAgent
 
 SEED = 42
@@ -119,10 +129,12 @@ class LegalSmoothingLoss(nn.Module):
     """Cross-entropy with label smoothing restricted to legal moves.
 
     Standard label smoothing would also give some target probability to
-    illegal moves, whose logits are masked to a huge negative value: the
-    loss would explode and say nothing useful. Here the smoothing mass
-    is only spread over the legal moves. Its effect is measured by the
-    "label smoothing" rows of the ``--cv`` study.
+    illegal moves, whose logits are masked to a huge negative value: each
+    illegal move would add a near-constant ~(smoothing / 4) * 1e4 to the
+    loss, making its value meaningless, and the smoothing actually
+    applied to the legal moves would be weaker than asked. Here the
+    smoothing mass is only spread over the legal moves. Its effect is
+    measured by the "label smoothing" rows of the ``--cv`` study.
     """
 
     def __init__(self, smoothing=0.05):
@@ -194,43 +206,26 @@ def expert_analysis(x, y):
           f" tied best move, {int(other.sum())} other")
 
 
-def _layout_from_state(state):
-    """Layout with the walls, food, Pacman and ghosts of a GameState."""
-    walls = state.getWalls()
-    food = state.getFood()
-    pacman = tuple(int(c) for c in state.getPacmanPosition())
-    ghosts = set(state.getGhostPositions())
-    rows = []
-    for y in range(walls.height - 1, -1, -1):
-        row = ""
-        for x in range(walls.width):
-            if walls[x][y]:
-                row += "%"
-            elif (x, y) == pacman:
-                row += "P"
-            elif (x, y) in ghosts:
-                row += "G"
-            else:
-                row += "." if food[x][y] else " "
-        rows.append(row)
-    return Layout(rows)
-
-
-def play_game(lay, pacman, ghosts):
-    """Play one game; return (score, outcome) with outcome in
-    'win', 'loss' or 'unfinished' (after MAX_GAME_MOVES Pacman moves).
+def play_game(start, pacman, ghosts):
+    """Play one game from a copy of the GameState ``start``.
 
     A minimal copy of the game loop of pacman.py, with a move limit.
+    Starting from the state itself (not a rebuilt layout) keeps
+    everything: food under a ghost, ghost headings, stacked ghosts.
+
+    Returns:
+        (score gained, number of Pacman moves, outcome) with outcome
+        'win', 'loss' or 'unfinished' (after MAX_GAME_MOVES moves).
     """
-    state = GameState()
-    state.initialize(lay, len(ghosts))
-    for _ in range(MAX_GAME_MOVES):
+    state = start.deepCopy()
+    for move in range(1, MAX_GAME_MOVES + 1):
         for agent in [pacman] + ghosts:
             index = 0 if agent is pacman else agent.index
             state = state.generateSuccessor(index, agent.get_action(state))
             if state.isWin() or state.isLose():
-                return state.getScore(), "win" if state.isWin() else "loss"
-    return state.getScore(), "unfinished"
+                outcome = "win" if state.isWin() else "loss"
+                return state.getScore() - start.getScore(), move, outcome
+    return state.getScore() - start.getScore(), MAX_GAME_MOVES, "unfinished"
 
 
 class RuleAgent(Agent):
@@ -246,10 +241,10 @@ def evaluate_games(model, path="datasets/pacman_test.pkl", n_games=100):
     """Play games on test-set mazes with three agents.
 
     Agents: the network agent, the network agent with its safety veto,
-    and the depth-3 lookahead rule. Every game starts from a test-set
-    state (unseen maze, often mid-game with a ghost close by); the
-    ghosts are a SmartyGhost and a GreedyGhost, as in run.py, with the
-    same random seeds for every agent.
+    and the depth-3 lookahead rule. Every game starts from a copy of a
+    random test-set state (unseen maze, usually mid-game); ghost 1 is a
+    SmartyGhost and ghost 2 a GreedyGhost, as in run.py, with the same
+    random seeds for every agent.
     """
     # The pickle is the course-provided test set (trusted source).
     with open(path, "rb") as f:
@@ -263,16 +258,17 @@ def evaluate_games(model, path="datasets/pacman_test.pkl", n_games=100):
         for game, i in enumerate(picks):
             random.seed(SEED + game)
             np.random.seed(SEED + game)
-            lay = _layout_from_state(states[i])
-            # Two ghosts on one cell give a single ghost in the layout.
-            ghosts = [SmartyGhost(1), GreedyGhost(2)][:lay.getNumGhosts()]
-            results.append(play_game(lay, agent, ghosts))
-        scores = np.array([r[0] for r in results])
-        outcomes = [r[1] for r in results]
+            n_ghosts = states[i].getNumAgents() - 1
+            ghosts = [SmartyGhost(1), GreedyGhost(2)][:n_ghosts]
+            results.append(play_game(states[i], agent, ghosts))
+        gains = np.array([r[0] for r in results])
+        moves = np.array([r[1] for r in results])
+        outcomes = [r[2] for r in results]
         print(f"  {name:15s} {outcomes.count('win')} wins, "
               f"{outcomes.count('loss')} losses, "
               f"{outcomes.count('unfinished')} unfinished out of "
-              f"{n_games}; mean score {scores.mean():.1f}")
+              f"{n_games}; mean score gained {gains.mean():.1f}, "
+              f"median game length {np.median(moves):.0f} moves")
 
 
 class Pipeline(nn.Module):
@@ -391,8 +387,11 @@ class Pipeline(nn.Module):
                 print(message)
         return val_acc
 
-    def cross_validate(self, k=5):
+    def cross_validate(self, k=5, only=None):
         """Ablation and settings study on k maze folds.
+
+        ``only`` optionally restricts the study to the variants whose
+        names it lists.
 
         Each variant is (model factory, input transform, settings). The
         transforms drop the maze channels (all variants but the CNN one)
@@ -416,6 +415,9 @@ class Pipeline(nn.Module):
             return transform
 
         final = (PacmanNetwork, keep(), {})
+        shallow_columns = [
+            search_column(depth, offset) for depth in SEARCH_DEPTHS[:-1]
+            for offset in range(N_SEARCH_FEATURES)]
         variants = {
             "depth-3 rule (no learning)": None,
             "linear policy (logistic regression)":
@@ -431,6 +433,10 @@ class Pipeline(nn.Module):
                  {}),
             "MLP, lookahead features only":
                 (PacmanNetwork, keep(HAND_COLUMNS, GLOBAL_HAND_COLUMNS), {}),
+            "MLP, no depth-1/2 lookahead features":
+                (PacmanNetwork, keep(shallow_columns), {}),
+            "MLP, no direction embedding":
+                (lambda: PacmanNetwork(use_direction=False), keep(), {}),
             "MLP, label smoothing 0": (*final[:2], {"smoothing": 0.0}),
             "MLP, label smoothing 0.1": (*final[:2], {"smoothing": 0.1}),
             "MLP, 10 epochs": (*final[:2], {"epochs": 10}),
@@ -438,6 +444,8 @@ class Pipeline(nn.Module):
         }
         y = self.dataset.actions
         for name, variant in variants.items():
+            if only is not None and name not in only:
+                continue
             scores, start = [], time.time()
             for fold, (train_idx, val_idx) in enumerate(self.maze_folds(k)):
                 if variant is None:
