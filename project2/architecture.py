@@ -1,34 +1,47 @@
 """Neural network that scores Pacman's four moves.
 
-The network reads the state as four "action tokens", one per move, and
-gives each token a score (logit):
+The network reads a state as four "move tokens", one per move, and gives
+each token a score (logit). Scoring moves with shared weights, instead
+of mapping a state vector to four outputs, means that a feature such as
+"this move walks into a ghost" is judged the same way whatever its
+direction.
 
-* A fully convolutional branch turns the maze channels into one
-  embedding per cell. The embedding of the cell a move leads to is
-  gathered and put in that move's token, so the same convolution
-  filters judge every direction (the design is translation equivariant).
-  Dilated convolutions give each cell a wide view of the maze.
-* A shared MLP encodes the hand-made per-action features (food and
-  ghost distances, safe area, ...).
-* A context vector (global features + pooled maze embedding) and a
-  learned embedding of the move direction are added to every token.
-* Self-attention layers let the tokens compare with each other, since
-  a move is good or bad relative to the other moves.
-* A shared head maps each token to a logit. Illegal moves get a very
-  low logit, so they are never predicted.
+* Move encoder: a shared MLP encodes the per-move features (legal flag,
+  hand-made food/ghost features and lookahead values, see data.py).
+* Maze branch (optional, ``use_grid``): a residual CNN with dilated
+  convolutions (receptive field covering most of the maze) turns the
+  maze channels into one embedding per cell. The embedding of the cell
+  each move leads to is added to that move's token, and the pooled maze
+  embedding goes into the context vector.
+* Context: the global features (and the pooled maze embedding) are
+  encoded once and added to every token, together with a learned
+  embedding of each direction. The direction embedding lets the network
+  reproduce the expert's North > South > East > West tie-breaking.
+* Move mixer (optional, ``use_mixer``): self-attention over the legal
+  move tokens, because a move is only good or bad compared with the
+  other moves (e.g. "the only move that does not lose").
+* Head: a shared MLP gives one logit per token. Illegal moves get a
+  very low logit, so they are never predicted.
+
+The optional parts exist for the ablation study run by
+``python train.py --cv`` (results in train.py). They did not improve
+accuracy, so the final model is the plain shared per-move MLP with
+context and direction embeddings (both options off by default, about
+16.5k parameters).
 """
 
 import torch
 import torch.nn as nn
 
 from data import (ACTION_VECTORS, N_ACTION_FEATURES, N_ACTIONS,
-                  N_CHANNELS, N_GLOBAL_FEATURES, split_input)
+                  N_CHANNELS, N_GLOBAL_FEATURES, PACMAN_CHANNEL,
+                  legal_mask, split_input)
 
 MASK_VALUE = -1e4
 
 
 class ConvBlock(nn.Module):
-    """Residual 3x3 convolution block with optional dilation."""
+    """Residual block: dilated 3x3 conv, then 3x3 conv, with BatchNorm."""
 
     def __init__(self, channels, dilation=1):
         super().__init__()
@@ -43,52 +56,99 @@ class ConvBlock(nn.Module):
         self.act = nn.GELU()
 
     def forward(self, x):
+        """Add the block output to its input (residual connection)."""
         return self.act(x + self.body(x))
 
 
-class PacmanNetwork(nn.Module):
-    """
-    Your neural network architecture.
-    """
-    def __init__(self, conv_channels=32, d_model=64, n_heads=4,
-                 n_layers=2, dropout=0.1):
-        super().__init__()
+class MazeEncoder(nn.Module):
+    """CNN giving one embedding per maze cell.
 
-        # Maze branch: per-cell embeddings.
+    With dilations 1, 2 and 4 the receptive field of a cell is 29 cells
+    wide, enough to see across a 20 x 10 maze.
+    """
+
+    def __init__(self, channels):
+        super().__init__()
         self.stem = nn.Sequential(
-            nn.Conv2d(N_CHANNELS, conv_channels, 3, padding=1),
-            nn.BatchNorm2d(conv_channels),
+            nn.Conv2d(N_CHANNELS, channels, 3, padding=1),
+            nn.BatchNorm2d(channels),
             nn.GELU(),
         )
         self.blocks = nn.Sequential(*[
-            ConvBlock(conv_channels, dilation=d) for d in (1, 2, 4)
-        ])
-        self.cell_proj = nn.Linear(conv_channels, d_model)
+            ConvBlock(channels, dilation=d) for d in (1, 2, 4)])
+        self.register_buffer(
+            "offsets", torch.tensor(ACTION_VECTORS, dtype=torch.long),
+            persistent=False)
 
-        # Per-action engineered features.
-        self.action_mlp = nn.Sequential(
+    def forward(self, grid):
+        """Return the cell embeddings next to Pacman and pooled ones.
+
+        Arguments:
+            grid: (B, N_CHANNELS, W, H) maze channels.
+
+        Returns:
+            neighbours: (B, N_ACTIONS, C), embedding of the cell each
+                move leads to,
+            pooled: (B, 2C), mean and max over the maze.
+        """
+        cells = self.blocks(self.stem(grid))
+        b, c, w, h = cells.shape
+        # data.py always keeps Pacman inside the window, so his one-hot
+        # channel gives his cell.
+        flat = grid[:, PACMAN_CHANNEL].reshape(b, -1).argmax(dim=1)
+        px = torch.div(flat, h, rounding_mode="floor")
+        py = flat % h
+        nx = (px[:, None] + self.offsets[None, :, 0]).clamp(0, w - 1)
+        ny = (py[:, None] + self.offsets[None, :, 1]).clamp(0, h - 1)
+        index = (nx * h + ny)[:, None, :].expand(b, c, N_ACTIONS)
+        neighbours = cells.reshape(b, c, -1).gather(2, index)
+        pooled = torch.cat([cells.mean(dim=(2, 3)),
+                            cells.amax(dim=(2, 3))], dim=1)
+        return neighbours.transpose(1, 2), pooled
+
+
+class PacmanNetwork(nn.Module):
+    """Move-token network: one logit per move (North, South, East, West).
+
+    Arguments:
+        use_grid: add the CNN maze branch (ablation only).
+        use_mixer: add self-attention between the move tokens (ablation
+            only).
+        conv_channels, d_model, n_heads, n_layers, dropout: sizes.
+    """
+
+    def __init__(self, use_grid=False, use_mixer=False, conv_channels=32,
+                 d_model=64, n_heads=4, n_layers=2, dropout=0.1):
+        super().__init__()
+        self.use_grid = use_grid
+        self.use_mixer = use_mixer
+
+        self.move_encoder = nn.Sequential(
             nn.Linear(N_ACTION_FEATURES, d_model),
             nn.GELU(),
             nn.Linear(d_model, d_model),
         )
-
-        # Context: global features + pooled maze embedding.
-        self.context_mlp = nn.Sequential(
-            nn.Linear(N_GLOBAL_FEATURES + 2 * conv_channels, d_model),
+        context_size = N_GLOBAL_FEATURES
+        if use_grid:
+            self.maze = MazeEncoder(conv_channels)
+            self.cell_proj = nn.Linear(conv_channels, d_model)
+            context_size += 2 * conv_channels
+        self.context_encoder = nn.Sequential(
+            nn.Linear(context_size, d_model),
             nn.GELU(),
             nn.Linear(d_model, d_model),
         )
-
         self.direction_embedding = nn.Parameter(
             torch.zeros(N_ACTIONS, d_model))
         self.token_norm = nn.LayerNorm(d_model)
 
-        layer = nn.TransformerEncoderLayer(
-            d_model, n_heads, dim_feedforward=2 * d_model,
-            dropout=dropout, activation="gelu", batch_first=True,
-            norm_first=True)
-        self.mixer = nn.TransformerEncoder(
-            layer, n_layers, enable_nested_tensor=False)
+        if use_mixer:
+            layer = nn.TransformerEncoderLayer(
+                d_model, n_heads, dim_feedforward=2 * d_model,
+                dropout=dropout, activation="gelu", batch_first=True,
+                norm_first=True)
+            self.mixer = nn.TransformerEncoder(
+                layer, n_layers, enable_nested_tensor=False)
 
         self.head = nn.Sequential(
             nn.LayerNorm(d_model),
@@ -98,43 +158,48 @@ class PacmanNetwork(nn.Module):
             nn.Linear(d_model, 1),
         )
 
-        self.register_buffer(
-            "offsets", torch.tensor(ACTION_VECTORS, dtype=torch.long),
-            persistent=False)
-
-    def _neighbour_cells(self, cells, pacman_map):
-        """Gather the cell embeddings of the four cells next to Pacman.
+    def forward(self, x):
+        """Return (B, N_ACTIONS) logits; illegal moves get MASK_VALUE.
 
         Arguments:
-            cells: (B, C, W, H) per-cell embeddings.
-            pacman_map: (B, W, H) one-hot map of Pacman's position.
-
-        Returns:
-            (B, N_ACTIONS, C) tensor.
+            x: (B, INPUT_SIZE) batch of flat inputs (data.state_to_tensor).
         """
-        b, c, w, h = cells.shape
-        flat = pacman_map.reshape(b, -1).argmax(dim=1)
-        px = torch.div(flat, h, rounding_mode="floor")
-        py = flat % h
-        nx = (px[:, None] + self.offsets[None, :, 0]).clamp(0, w - 1)
-        ny = (py[:, None] + self.offsets[None, :, 1]).clamp(0, h - 1)
-        index = (nx * h + ny)[:, None, :].expand(b, c, N_ACTIONS)
-        return cells.reshape(b, c, -1).gather(2, index).transpose(1, 2)
-
-    def forward(self, x):
         grid, acts, glob = split_input(x)
-        legal = acts[:, :, 0] > 0.5
+        legal = legal_mask(x)
 
-        cells = self.blocks(self.stem(grid))
-        neighbours = self.cell_proj(self._neighbour_cells(cells, grid[:, 2]))
+        tokens = self.move_encoder(acts) + self.direction_embedding
+        context = glob
+        if self.use_grid:
+            neighbours, pooled = self.maze(grid)
+            tokens = tokens + self.cell_proj(neighbours)
+            context = torch.cat([glob, pooled], dim=1)
+        tokens = self.token_norm(tokens + self.context_encoder(context)[
+            :, None, :])
 
-        pooled = torch.cat([cells.mean(dim=(2, 3)),
-                            cells.amax(dim=(2, 3))], dim=1)
-        context = self.context_mlp(torch.cat([glob, pooled], dim=1))
-
-        tokens = (neighbours + self.action_mlp(acts)
-                  + context[:, None, :] + self.direction_embedding)
-        tokens = self.mixer(self.token_norm(tokens))
+        if self.use_mixer:
+            # Illegal moves are hidden from attention. A state without
+            # any legal move cannot happen; it is guarded against anyway.
+            ignore = ~legal & legal.any(dim=1, keepdim=True)
+            tokens = self.mixer(tokens, src_key_padding_mask=ignore)
 
         logits = self.head(tokens).squeeze(-1)
         return logits.masked_fill(~legal, MASK_VALUE)
+
+
+class LinearPolicy(nn.Module):
+    """Ablation baseline: a shared linear score per move.
+
+    This is multinomial logistic regression on the per-move features,
+    with one weight vector shared by the four moves.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.score = nn.Linear(N_ACTION_FEATURES, 1)
+        self.direction_bias = nn.Parameter(torch.zeros(N_ACTIONS))
+
+    def forward(self, x):
+        """Return (B, N_ACTIONS) logits; illegal moves get MASK_VALUE."""
+        _, acts, _ = split_input(x)
+        logits = self.score(acts).squeeze(-1) + self.direction_bias
+        return logits.masked_fill(~legal_mask(x), MASK_VALUE)

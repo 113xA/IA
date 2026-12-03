@@ -1,25 +1,36 @@
 """Dataset handling and feature engineering for imitation learning.
 
-A GameState is turned into one flat float tensor made of three parts:
+What the data looks like (checked on ``pacman_dataset.pkl``):
 
-1. Spatial channels (``N_CHANNELS`` x ``GRID_W`` x ``GRID_H``): walls,
-   food, Pacman, ghosts and two maze-distance fields. They feed the
-   convolutional branch of the network.
-2. Per-action features (``N_ACTIONS`` x ``N_ACTION_FEATURES``): for each
-   move, what Pacman would gain (food) and risk (ghosts) by taking it.
-   Every distance is a true maze distance (BFS), not a Manhattan one,
-   because walls make Manhattan distances misleading.
-3. Global features (``N_GLOBAL_FEATURES``) about the whole state.
+* 30611 (GameState, action) pairs from 450 different mazes, all 20 x 10,
+  with one or two ghosts. The test set holds 1600 other mazes.
+* The expert never plays ``Stop``; there are no capsules and no scared
+  ghosts. Only the four moves are therefore modelled.
+* The expert behaves like a short adversarial search: the "first best
+  move of a 3-move minimax" (see ``Lookahead``) matches 99.8% of its
+  decisions. ``train.py`` prints this check (``expert_analysis``).
 
-The legal-action mask is the first per-action feature, so the network
-and the agent can both rule out illegal moves.
+A GameState is turned into one flat float tensor of ``INPUT_SIZE``
+values, made of three consecutive blocks (``split_input`` cuts it):
 
-The expert never stops (no ``Stop`` in the dataset), so only the four
-moves are modelled.
+1. Maze channels, ``N_CHANNELS x GRID_W x GRID_H``: walls, food, Pacman,
+   ghosts, Pacman maze distance, ghost maze distance, ghost reach time
+   and four ghost-heading maps. They feed the optional convolutional
+   branch of the network, which the ablation study (train.py) found
+   unnecessary; they are kept so that the study can be re-run.
+2. Per-move features, ``N_ACTIONS x N_ACTION_FEATURES`` (order North,
+   South, East, West). Column 0 is the legal-move mask. Then come
+   ``N_HAND_FEATURES`` hand-made features (food gain, ghost risk, ...)
+   and ``N_SEARCH_FEATURES`` lookahead features per search depth.
+3. ``N_GLOBAL_FEATURES`` features about the whole state.
+
+Distances are maze distances (BFS through the corridors) unless the
+feature name says Manhattan: walls make straight-line distances
+misleading in Pacman.
 """
 
 import pickle
-from collections import deque
+from collections import OrderedDict, deque
 
 import numpy as np
 import torch
@@ -27,7 +38,9 @@ from torch.utils.data import Dataset
 
 from pacman_module.game import Directions
 
-# Fixed action order shared by the dataset, the network and the agent.
+# Fixed move order shared by the dataset, the network and the agent. It
+# is also the order in which the game lists legal moves, which matters
+# because the expert breaks ties in this order.
 ACTIONS = [Directions.NORTH, Directions.SOUTH,
            Directions.EAST, Directions.WEST]
 ACTION_TO_INDEX = {a: i for i, a in enumerate(ACTIONS)}
@@ -35,59 +48,97 @@ ACTION_VECTORS = [(0, 1), (0, -1), (1, 0), (-1, 0)]
 REVERSE_INDEX = [1, 0, 3, 2]
 N_ACTIONS = len(ACTIONS)
 
-# Every maze of the dataset and of the test set is 20 x 10.
+# Size of the maze window seen by the network. Every maze of the data is
+# 20 x 10; a larger maze is cropped around Pacman, a smaller one padded
+# with walls (see ``_window``).
 GRID_W = 20
 GRID_H = 10
-# Channels: walls, food, Pacman, ghosts, Pacman distance, ghost distance,
-# ghost reach time (direction aware), then one ghost-heading map per
-# direction (North, South, East, West).
 N_CHANNELS = 11
-HEADING_CHANNELS = [7, 8, 9, 10]
+PACMAN_CHANNEL = 2
 
-# Depths of the adversarial lookahead searches (see ``Lookahead``).
+# Lookahead depths. Depths 1 and 2 add context; depth 3 is the one that
+# matches the expert (``expert_analysis`` in train.py).
 SEARCH_DEPTHS = (1, 2, 3)
+N_SEARCH_FEATURES = 5
+# Inside one depth block: regret, is best, is first best, loses, wins.
+FIRST_BEST_OFFSET = 2
+LOSES_OFFSET = 3
 
-N_BASE_ACTION_FEATURES = 32
-N_ACTION_FEATURES = N_BASE_ACTION_FEATURES + 5 * len(SEARCH_DEPTHS)
+N_HAND_FEATURES = 26
+HAND_COLUMNS = slice(1, 1 + N_HAND_FEATURES)
+SEARCH_COLUMNS = slice(1 + N_HAND_FEATURES, None)
+N_ACTION_FEATURES = 1 + N_HAND_FEATURES \
+    + N_SEARCH_FEATURES * len(SEARCH_DEPTHS)
 N_GLOBAL_FEATURES = 10
 
 GRID_SIZE = N_CHANNELS * GRID_W * GRID_H
 ACTION_SIZE = N_ACTIONS * N_ACTION_FEATURES
 INPUT_SIZE = GRID_SIZE + ACTION_SIZE + N_GLOBAL_FEATURES
 
-# Scale for maze distances, and value used for unreachable cells.
+# Scale for distances; value used for walls and unreachable cells.
 DIST_SCALE = 30.0
 UNREACHABLE = 999
 
-# BFS results are cached per (maze, source cell): states of one game share
-# their maze, so most distance maps are computed only once.
-_BFS_CACHE = {}
-_BFS_CACHE_MAX = 200000
-# One ``Lookahead`` search object per maze.
-_LOOKAHEADS = {}
+
+def search_column(depth, offset):
+    """Column of a lookahead feature in the per-move feature matrix."""
+    return 1 + N_HAND_FEATURES \
+        + N_SEARCH_FEATURES * SEARCH_DEPTHS.index(depth) + offset
 
 
-def bfs_distances(walls, walls_key, source):
-    """Return maze distances from ``source`` to every cell.
+class LRUCache:
+    """Small least-recently-used cache with a bounded number of entries.
+
+    States of one game share their maze, so distance maps are reused a
+    lot; the bound keeps memory low on long runs.
+    """
+
+    def __init__(self, max_size):
+        self.max_size = max_size
+        self.items = OrderedDict()
+
+    def get(self, key):
+        """Return the cached value of ``key`` (None if absent)."""
+        value = self.items.get(key)
+        if value is not None:
+            self.items.move_to_end(key)
+        return value
+
+    def put(self, key, value):
+        """Store ``value`` under ``key``, dropping the oldest entry."""
+        self.items[key] = value
+        if len(self.items) > self.max_size:
+            self.items.popitem(last=False)
+        return value
+
+
+_DISTANCES = LRUCache(50000)    # int16 maps of 20 x 10 cells: ~20 MB max
+_LOOKAHEADS = LRUCache(2000)    # one search object per maze
+
+
+def bfs_distances(walls, walls_key, sources):
+    """Return maze distances from the nearest of ``sources`` to each cell.
 
     Arguments:
         walls: boolean numpy array of shape (width, height).
         walls_key: hashable key identifying the maze (for the cache).
-        source: (x, y) start cell.
+        sources: tuple or frozenset of (x, y) start cells (several for a
+            multi-source search, e.g. all food cells).
 
     Returns:
-        An int numpy array of shape (width, height); walls and
+        An int16 numpy array of shape (width, height); walls and
         unreachable cells hold ``UNREACHABLE``.
     """
-    key = (walls_key, source)
-    cached = _BFS_CACHE.get(key)
-    if cached is not None:
-        return cached
+    key = ("bfs", walls_key, frozenset(sources))
+    dist = _DISTANCES.get(key)
+    if dist is not None:
+        return dist
 
     width, height = walls.shape
-    dist = np.full((width, height), UNREACHABLE, dtype=np.int32)
-    dist[source] = 0
-    queue = deque([source])
+    dist = np.full((width, height), UNREACHABLE, dtype=np.int16)
+    for s in sources:
+        dist[s] = 0
+    queue = deque(sources)
     while queue:
         x, y = queue.popleft()
         d = dist[x, y] + 1
@@ -97,11 +148,7 @@ def bfs_distances(walls, walls_key, source):
                     and not walls[nx, ny] and dist[nx, ny] == UNREACHABLE):
                 dist[nx, ny] = d
                 queue.append((nx, ny))
-
-    if len(_BFS_CACHE) > _BFS_CACHE_MAX:
-        _BFS_CACHE.clear()
-    _BFS_CACHE[key] = dist
-    return dist
+    return _DISTANCES.put(key, dist)
 
 
 def _ghost_moves(walls, x, y, heading):
@@ -130,17 +177,17 @@ def ghost_reach_times(walls, walls_key, source, heading):
             the ghost has no direction yet (it may then go anywhere).
 
     Returns:
-        An int numpy array of shape (width, height); walls and
+        An int16 numpy array of shape (width, height); walls and
         unreachable cells hold ``UNREACHABLE``.
     """
     key = ("ghost", walls_key, source, heading)
-    cached = _BFS_CACHE.get(key)
-    if cached is not None:
-        return cached
+    times = _DISTANCES.get(key)
+    if times is not None:
+        return times
 
     width, height = walls.shape
     seen = np.zeros((width, height, N_ACTIONS), dtype=bool)
-    times = np.full((width, height), UNREACHABLE, dtype=np.int32)
+    times = np.full((width, height), UNREACHABLE, dtype=np.int16)
     times[source] = 0
     queue = deque([(source[0], source[1], heading, 0)])
     while queue:
@@ -151,18 +198,18 @@ def ghost_reach_times(walls, walls_key, source, heading):
                 seen[nx, ny, i] = True
                 times[nx, ny] = min(times[nx, ny], t + 1)
                 queue.append((nx, ny, i, t + 1))
-
-    if len(_BFS_CACHE) > _BFS_CACHE_MAX:
-        _BFS_CACHE.clear()
-    _BFS_CACHE[key] = times
-    return times
+    return _DISTANCES.put(key, times)
 
 
 def greedy_ghost_step(walls, ghost, heading, target):
-    """Predict the next cell of a greedy ghost chasing ``target``.
+    """Predict the next cell of a ghost, assuming it is greedy.
 
     Mirrors ``GreedyGhost``: among its legal moves, the ghost takes the
-    first one that minimises the Manhattan distance to Pacman.
+    first one that minimises the Manhattan distance to Pacman. The game
+    state does not say which kind of ghost is playing, so this model is
+    used for every ghost; for a ``SmartyGhost`` (which plans with A*) it
+    is only an approximation, and the lookahead features, which assume
+    a worst-case ghost, cover that case.
     """
     x, y = ghost
     moves = _ghost_moves(walls, x, y, heading)
@@ -184,10 +231,10 @@ class Lookahead:
     ``score - FOOD_WEIGHT * maze distance to the nearest food``, so that
     moving towards food breaks ties between equal scores.
 
-    Data analysis showed that the expert's moves are very consistent
-    with such a 3-move search. The values of the four moves are given to
-    the network as features; the network still has to learn how to use
-    them (and how to break ties between equally valued moves).
+    The expert's moves are very consistent with such a 3-move search
+    (``expert_analysis`` in train.py). The values of the four moves are
+    given to the network as features; the network still learns how to
+    use them, how to break ties and when to trust other features.
 
     Alpha-beta pruning is used, with a fresh window for every root move,
     so the returned value of each move is exact.
@@ -199,6 +246,7 @@ class Lookahead:
     FOOD = 10
 
     def __init__(self, walls, walls_key):
+        """Precompute the open neighbours of every free cell."""
         self.walls = walls
         self.walls_key = walls_key
         width, height = walls.shape
@@ -212,27 +260,14 @@ class Lookahead:
                         if not walls[x + dx, y + dy]]
 
     def _food_distance(self, cell, food):
-        """Maze distance from ``cell`` to the nearest food of ``food``."""
+        """Maze distance from ``cell`` to the nearest cell of ``food``."""
         if not food:
             return 0
-        key = ("food", self.walls_key, food)
-        dist = _BFS_CACHE.get(key)
-        if dist is None:
-            # Multi-source BFS from every food cell.
-            dist = {f: 0 for f in food}
-            queue = deque(food)
-            while queue:
-                c = queue.popleft()
-                for _, n in self.neighbours[c]:
-                    if n not in dist:
-                        dist[n] = dist[c] + 1
-                        queue.append(n)
-            if len(_BFS_CACHE) > _BFS_CACHE_MAX:
-                _BFS_CACHE.clear()
-            _BFS_CACHE[key] = dist
-        return dist.get(cell, UNREACHABLE)
+        dist = bfs_distances(self.walls, self.walls_key, food)
+        return int(dist[cell])
 
     def _ghost_moves(self, ghost):
+        """(heading, cell) pairs a ghost (x, y, heading) can move to."""
         x, y, heading = ghost
         moves = self.neighbours[(x, y)]
         if heading >= 0 and len(moves) > 1:
@@ -240,6 +275,7 @@ class Lookahead:
         return moves
 
     def _pacman_turn(self, pacman, ghosts, food, score, depth, alpha, beta):
+        """Max node: Pacman picks the move with the highest value."""
         if depth == 0:
             return score - self.FOOD_WEIGHT * self._food_distance(
                 pacman, food)
@@ -253,6 +289,7 @@ class Lookahead:
         return value
 
     def _pacman_move(self, cell, ghosts, food, score, depth, alpha, beta):
+        """Apply a Pacman move (time penalty, death, food) then ghosts."""
         score -= 1
         if any((g[0], g[1]) == cell for g in ghosts):
             return score + self.DEATH
@@ -266,6 +303,7 @@ class Lookahead:
 
     def _ghost_turn(self, pacman, ghosts, index, moved, food, score, depth,
                     alpha, beta):
+        """Min node: ghost ``index`` moves, then the next ghost."""
         if index == len(ghosts):
             return self._pacman_turn(pacman, moved, food, score, depth - 1,
                                      alpha, beta)
@@ -305,13 +343,15 @@ def _search_features(values):
     """Turn the minimax values of the moves into features.
 
     For each move: its regret (gap to the best move, in units of one
-    food), whether it is a best move, whether it is the first best move
-    in the North/South/East/West order, and whether it surely loses or
-    wins within the horizon.
+    food, capped at 3), whether it is a best move, whether it is the
+    first best move in the North/South/East/West order, and whether it
+    surely loses or wins within the horizon.
     """
+    feats = np.zeros((N_ACTIONS, N_SEARCH_FEATURES), dtype=np.float32)
     legal = [v for v in values if v is not None]
+    if not legal:
+        return feats
     best = max(legal)
-    feats = np.zeros((N_ACTIONS, 5), dtype=np.float32)
     first_found = False
     for i, v in enumerate(values):
         if v is None:
@@ -329,144 +369,140 @@ def _search_features(values):
 
 
 def _scaled(dist):
-    """Map a distance to [0, 2]; unreachable cells map to 2."""
+    """Map a distance to [0, 2]; walls and unreachable cells map to 2."""
     return np.minimum(dist, 2 * DIST_SCALE) / DIST_SCALE
 
 
-def _fit(array):
-    """Crop or zero-pad a (width, height) array to the fixed grid size."""
-    out = np.zeros((GRID_W, GRID_H), dtype=np.float32)
-    w = min(GRID_W, array.shape[0])
-    h = min(GRID_H, array.shape[1])
-    out[:w, :h] = array[:w, :h]
+def _window(array, origin, fill=0.0):
+    """Cut the GRID_W x GRID_H window starting at ``origin``.
+
+    Cells outside the maze are set to ``fill`` (1 for the wall channel,
+    so that padding looks like walls).
+    """
+    out = np.full((GRID_W, GRID_H), fill, dtype=np.float32)
+    part = array[origin[0]:origin[0] + GRID_W,
+                 origin[1]:origin[1] + GRID_H]
+    out[:part.shape[0], :part.shape[1]] = part
     return out
 
 
-def _action_features(walls, walls_key, food, food_idx, ghosts, headings,
-                     ghost_dists, ghost_field, ghost_times, time_field,
-                     pacman, direction, food_dist_now, ghost_dist_now):
-    """Build the per-action feature matrix (N_ACTIONS x N_ACTION_FEATURES).
+def _window_origin(shape, pacman):
+    """Window origin keeping Pacman inside it (0 for mazes that fit)."""
+    return tuple(
+        int(np.clip(p - g // 2, 0, max(s - g, 0)))
+        for s, g, p in zip(shape, (GRID_W, GRID_H), pacman))
 
-    Food side: does the move eat, how close does it bring Pacman to food,
-    and how much food lies nearby. Ghost side: how far are the ghosts from
-    the new cell (the ghosts move right after Pacman, so 0 means death and
-    1 means a ghost can catch Pacman next turn), and how much of the maze
-    Pacman still reaches before any ghost (a "Voronoi" safe area, which is
-    small in dead ends). The ghost side is computed twice: with plain
-    maze distances and with direction-aware ghost reach times (ghosts
-    cannot turn around), plus the predicted move of a greedy ghost. The
-    last features describe the move itself.
+
+def _hand_features(walls, walls_key, food, food_cells, ghosts, headings,
+                   ghost_field, ghost_times, time_field, pacman,
+                   direction, food_dist_now, ghost_dist_now):
+    """Hand-made features of each move (N_ACTIONS x N_HAND_FEATURES).
+
+    * Food: does the move eat, how close does it bring Pacman to food,
+      how much food lies nearby (raw count and a 1/distance weighted
+      sum that favours big clusters).
+    * Ghost danger with maze distances: distance from the nearest and
+      the farthest ghost to the new cell (ghosts move right after
+      Pacman: 0 means walking into a ghost, 1 means a ghost can catch
+      Pacman on its turn), and the Manhattan distance for comparison.
+    * Escape room: the "Voronoi" area of cells Pacman reaches strictly
+      before any ghost, the food in it and the nearest such food. A dead
+      end next to a ghost has a tiny area.
+    * The same ghost features with direction-aware reach times (ghosts
+      cannot turn around), and the predicted step of a greedy ghost.
+    * The move itself: number of exits of the new cell, U-turn, going
+      straight on.
     """
     width, height = walls.shape
-    feats = np.zeros((N_ACTIONS, N_BASE_ACTION_FEATURES), dtype=np.float32)
-    n_food = max(int(food.sum()), 1)
+    feats = np.zeros((N_ACTIONS, N_HAND_FEATURES), dtype=np.float32)
+    n_food = max(len(food_cells), 1)
     free = max(int((~walls).sum()), 1)
     reverse = Directions.REVERSE.get(direction, Directions.STOP)
+    food_idx = tuple(np.array(food_cells, dtype=int).reshape(-1, 2).T)
 
     for i, (dx, dy) in enumerate(ACTION_VECTORS):
         nx, ny = pacman[0] + dx, pacman[1] + dy
         if not (0 <= nx < width and 0 <= ny < height) or walls[nx, ny]:
             continue
         new = (nx, ny)
-        dist = bfs_distances(walls, walls_key, new)
+        dist = bfs_distances(walls, walls_key, (new,)).astype(np.int32)
 
-        # Food after the move.
-        if food_idx[0].size:
-            food_d = dist[food_idx]
-            nearest = int(food_d.min())
-        else:
-            food_d = np.zeros(0)
-            nearest = 0
-        eats = float(food[nx, ny])
+        # Food.
+        food_d = dist[food_idx]
+        nearest = int(food_d.min()) if food_cells else 0
 
-        # Ghosts after the move.
-        g_to_new = sorted(int(gd[nx, ny]) for gd in ghost_dists)
-        g_min = g_to_new[0]
-        g_max = g_to_new[-1]
-        manhattan = min(abs(nx - gx) + abs(ny - gy) for gx, gy in ghosts)
+        # Ghost danger, maze distances.
+        g_to_new = sorted(
+            int(bfs_distances(walls, walls_key, (g,))[new]) for g in ghosts)
+        g_min = g_to_new[0] if ghosts else UNREACHABLE
+        g_max = g_to_new[-1] if ghosts else UNREACHABLE
+        manhattan = min((abs(nx - gx) + abs(ny - gy) for gx, gy in ghosts),
+                        default=UNREACHABLE)
 
-        # Cells (and food) Pacman reaches strictly before every ghost.
+        # Escape room against the maze-distance ghost field.
         safe = dist < ghost_field
-        safe_area = safe.sum() / free
-        safe_food = (safe & food).sum()
         safe_food_d = dist[safe & food]
-        nearest_safe = int(safe_food_d.min()) if safe_food_d.size else (
-            UNREACHABLE)
 
         # Same, with direction-aware ghost reach times.
-        t_to_new = sorted(int(gt[nx, ny]) for gt in ghost_times)
-        t_min = t_to_new[0]
-        t_max = t_to_new[-1]
+        t_to_new = sorted(int(t[new]) for t in ghost_times)
+        t_min = t_to_new[0] if ghosts else UNREACHABLE
+        t_max = t_to_new[-1] if ghosts else UNREACHABLE
         safe_t = dist < time_field
         safe_t_food_d = dist[safe_t & food]
-        nearest_safe_t = int(safe_t_food_d.min()) if safe_t_food_d.size \
-            else UNREACHABLE
 
         # Where would greedy ghosts go after this move?
         steps = [greedy_ghost_step(walls, g, h, new)
                  for g, h in zip(ghosts, headings)]
-        caught = float(any(c == new for c in steps))
-        after = min(int(bfs_distances(walls, walls_key, c)[nx, ny])
-                    for c in steps)
-
-        degree = sum(
-            1 for ddx, ddy in ACTION_VECTORS
-            if not walls[nx + ddx, ny + ddy])
+        after = min((int(bfs_distances(walls, walls_key, (c,))[new])
+                     for c in steps), default=UNREACHABLE)
 
         feats[i] = [
-            1.0,                                    # legal
-            eats,
+            float(food[nx, ny]),                    # eats a food
             _scaled(nearest),
             float(np.clip(nearest - food_dist_now, -1, 1)),
             (food_d <= 3).sum() / n_food,
             (food_d <= 8).sum() / n_food,
-            (1.0 / (food_d + 1.0)).sum() if food_d.size else 0.0,
+            (1.0 / (food_d + 1.0)).sum(),
             _scaled(g_min),
             _scaled(g_max),
-            1.0 / (g_min + 1.0),
             float(g_min == 0),                      # walks into a ghost
             float(g_min <= 1),                      # ghost can catch next
-            float(g_min <= 2),
-            manhattan / DIST_SCALE,
+            _scaled(manhattan),                     # Manhattan, not maze
             float(np.clip(g_min - ghost_dist_now, -1, 1)),
-            safe_area,
-            safe_food / n_food,
-            _scaled(nearest_safe),
-            degree / 4.0,
-            float(ACTIONS[i] == reverse),
-            float(ACTIONS[i] == direction),         # keeps going straight
+            safe.sum() / free,
+            (safe & food).sum() / n_food,
+            _scaled(safe_food_d.min() if safe_food_d.size else UNREACHABLE),
             _scaled(t_min),
             _scaled(t_max),
-            1.0 / (t_min + 1.0),
             float(t_min <= 1),                      # a ghost can get there
-            float(t_min <= 2),
             safe_t.sum() / free,
             (safe_t & food).sum() / n_food,
-            _scaled(nearest_safe_t),
-            caught,                                 # greedy ghost lands on it
+            _scaled(safe_t_food_d.min() if safe_t_food_d.size
+                    else UNREACHABLE),
+            float(any(c == new for c in steps)),    # greedy ghost lands
             _scaled(after),
-            1.0 / (after + 1.0),
+            sum(not walls[nx + a, ny + b] for a, b in ACTION_VECTORS) / 4.0,
+            float(ACTIONS[i] == reverse),           # U-turn
+            float(ACTIONS[i] == direction),         # goes straight on
         ]
     return feats
 
 
 def state_to_tensor(state):
-    """
-    Build the input of your network.
-    We encourage you to do some clever feature engineering here!
-
-    Returns:
-        A tensor of features representing the state
+    """Build the input of the network from a GameState.
 
     Arguments:
         state: a GameState object
+
+    Returns:
+        A float tensor of ``INPUT_SIZE`` values: the maze channels, the
+        per-move features and the global features, flattened and
+        concatenated (see the module docstring and ``split_input``).
     """
-    walls_grid = state.getWalls()
-    walls = np.array(walls_grid.data, dtype=bool)
+    walls = np.array(state.getWalls().data, dtype=bool)
     walls_key = walls.tobytes()
     food = np.array(state.getFood().data, dtype=bool)
-    food_idx = np.nonzero(food)
-    n_food = int(food.sum())
+    food_cells = tuple(zip(*(c.tolist() for c in np.nonzero(food))))
 
     pacman = tuple(int(c) for c in state.getPacmanPosition())
     ghosts = [tuple(int(c) for c in g) for g in state.getGhostPositions()]
@@ -474,65 +510,70 @@ def state_to_tensor(state):
                 for d in state.getGhostDirections()]
     direction = state.getPacmanState().configuration.direction
 
-    pac_dist = bfs_distances(walls, walls_key, pacman)
-    ghost_dists = [bfs_distances(walls, walls_key, g) for g in ghosts]
-    ghost_field = np.minimum.reduce(ghost_dists)
+    # Distance fields (all UNREACHABLE when there is no ghost).
+    nothing = np.full(walls.shape, UNREACHABLE, dtype=np.int16)
+    pac_dist = bfs_distances(walls, walls_key, (pacman,))
+    ghost_field = np.minimum.reduce(
+        [nothing] + [bfs_distances(walls, walls_key, (g,)) for g in ghosts])
     ghost_times = [ghost_reach_times(walls, walls_key, g, h)
                    for g, h in zip(ghosts, headings)]
-    time_field = np.minimum.reduce(ghost_times)
+    time_field = np.minimum.reduce([nothing] + ghost_times)
 
-    food_dist_now = int(pac_dist[food_idx].min()) if n_food else 0
-    ghost_dist_now = int(min(gd[pacman] for gd in ghost_dists))
+    food_dist_now = int(
+        bfs_distances(walls, walls_key, food_cells)[pacman]) \
+        if food_cells else 0
+    ghost_dist_now = int(ghost_field[pacman])
 
-    # 1. Spatial channels.
-    pac_map = np.zeros_like(walls, dtype=np.float32)
+    # 1. Maze channels.
+    pac_map = np.zeros(walls.shape, dtype=np.float32)
     pac_map[pacman] = 1.0
-    ghost_map = np.zeros_like(walls, dtype=np.float32)
+    ghost_map = np.zeros(walls.shape, dtype=np.float32)
     heading_maps = np.zeros((N_ACTIONS,) + walls.shape, dtype=np.float32)
     for g, h in zip(ghosts, headings):
         ghost_map[g] += 1.0
         if h >= 0:
             heading_maps[h][g] += 1.0
+    origin = _window_origin(walls.shape, pacman)
     grid = np.stack([
-        _fit(walls.astype(np.float32)),
-        _fit(food.astype(np.float32)),
-        _fit(pac_map),
-        _fit(ghost_map),
-        _fit(_scaled(pac_dist)),
-        _fit(_scaled(ghost_field)),
-        _fit(_scaled(time_field)),
-    ] + [_fit(m) for m in heading_maps])
+        _window(walls.astype(np.float32), origin, fill=1.0),
+        _window(food.astype(np.float32), origin),
+        _window(pac_map, origin),
+        _window(ghost_map, origin),
+        _window(_scaled(pac_dist), origin, fill=2.0),
+        _window(_scaled(ghost_field), origin, fill=2.0),
+        _window(_scaled(time_field), origin, fill=2.0),
+    ] + [_window(m, origin) for m in heading_maps])
 
-    # 2. Per-action features: hand-made ones, then lookahead ones.
-    actions = _action_features(
-        walls, walls_key, food, food_idx, ghosts, headings, ghost_dists,
-        ghost_field, ghost_times, time_field, pacman, direction,
-        food_dist_now, ghost_dist_now)
+    # 2. Per-move features: legal mask, hand-made, lookahead.
+    legal = np.array([[not walls[pacman[0] + dx, pacman[1] + dy]]
+                      for dx, dy in ACTION_VECTORS], dtype=np.float32)
+    hand = _hand_features(
+        walls, walls_key, food, food_cells, ghosts, headings, ghost_field,
+        ghost_times, time_field, pacman, direction, food_dist_now,
+        ghost_dist_now)
     search = _LOOKAHEADS.get(walls_key)
     if search is None:
-        if len(_LOOKAHEADS) > 5000:
-            _LOOKAHEADS.clear()
-        search = _LOOKAHEADS[walls_key] = Lookahead(walls, walls_key)
+        search = _LOOKAHEADS.put(walls_key, Lookahead(walls, walls_key))
     ghost_tuples = [g + (h,) for g, h in zip(ghosts, headings)]
-    food_set = frozenset(zip(*(idx.tolist() for idx in food_idx)))
     search_feats = [
-        _search_features(search.values(pacman, ghost_tuples, food_set, d))
+        _search_features(search.values(pacman, ghost_tuples,
+                                       frozenset(food_cells), d))
         for d in SEARCH_DEPTHS]
+    actions = np.concatenate([legal, hand] + search_feats, axis=1)
     deepest = search_feats[-1]
-    actions = np.concatenate([actions] + search_feats, axis=1)
 
     # 3. Global features.
     glob = np.array([
-        float(len(ghosts) > 1),
-        n_food / 10.0,
+        len(ghosts) / 2.0,
+        len(food_cells) / 10.0,
         _scaled(food_dist_now),
         _scaled(ghost_dist_now),
         float(ghost_dist_now <= 2),
-        actions[:, 0].sum() / 4.0,
+        legal.sum() / 4.0,
         _scaled(int(time_field[pacman])),
         float(time_field[pacman] <= 2),
         deepest[:, 1].sum() / 4.0,              # number of best moves
-        float(deepest[:, 3].sum() == actions[:, 0].sum()),  # all lose
+        float(deepest[:, LOSES_OFFSET].sum() == legal.sum()),  # all lose
     ], dtype=np.float32)
 
     return torch.from_numpy(np.concatenate(
@@ -540,7 +581,13 @@ def state_to_tensor(state):
 
 
 def split_input(x):
-    """Split a batch of flat inputs into (grid, action feats, globals)."""
+    """Split a batch of flat inputs into its three blocks.
+
+    Returns:
+        grid: (B, N_CHANNELS, GRID_W, GRID_H) maze channels,
+        acts: (B, N_ACTIONS, N_ACTION_FEATURES) per-move features,
+        glob: (B, N_GLOBAL_FEATURES) global features.
+    """
     grid = x[:, :GRID_SIZE].view(-1, N_CHANNELS, GRID_W, GRID_H)
     acts = x[:, GRID_SIZE:GRID_SIZE + ACTION_SIZE].view(
         -1, N_ACTIONS, N_ACTION_FEATURES)
@@ -548,15 +595,26 @@ def split_input(x):
     return grid, acts, glob
 
 
+def legal_mask(x):
+    """(B, N_ACTIONS) boolean mask of the legal moves of a batch."""
+    return split_input(x)[1][:, :, 0] > 0.5
+
+
 class PacmanDataset(Dataset):
+    """Expert (state, move) pairs turned into tensors.
+
+    Attributes:
+        inputs: (N, INPUT_SIZE) float tensor (see ``state_to_tensor``).
+        actions: (N,) long tensor of move indices in ``ACTIONS`` order.
+        groups: (N,) long tensor, the maze id of every sample, used to
+            validate on mazes never seen during training (as on the
+            leaderboard test set).
+    """
+
     def __init__(self, path):
         """
         Load and transform the pickled dataset into a format suitable
         for training your architecture.
-
-        Besides inputs and action indices, the maze of every sample is
-        kept (``self.groups``) so that validation can be done on mazes
-        never seen during training, as on the leaderboard test set.
 
         Arguments:
             path: The file path to the pickled dataset.
