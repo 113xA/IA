@@ -93,9 +93,10 @@ GreedyGhost; median game length 14 moves)::
     network + veto   42 wins, 58 losses, mean score gained -75.7
     depth-3 rule     42 wins, 58 losses, mean score gained -75.7
 
-The three agents have the same outcomes: the network plays like the
-search it imitates, and the safety veto of ``PacmanAgent`` never
-changes an outcome, so it is off by default. These games are hard
+The three agents have the same wins and losses (the mean score gained
+differs by 0.1 only): the network plays like the search it imitates,
+and the safety veto of ``PacmanAgent`` changes a few moves but no
+outcome, so it is off by default. These games are hard
 (adversarial SmartyGhost, positions taken in the middle of a game);
 from the start of ``test_layout`` the agent wins (run.py).
 """

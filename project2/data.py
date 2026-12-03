@@ -375,9 +375,10 @@ def _search_features(values):
 
     For each move: minus its regret (the gap to the best move, in units
     of one food, floored at -3, so 0 for a best move), whether it is a
-    best move, whether it is the
-    first best move in the North/South/East/West order, and whether it
-    surely loses or wins within the horizon.
+    best move, whether it is the first best move in the
+    North/South/East/West order, and whether it surely loses or wins
+    within the horizon. Columns are written through the ``*_OFFSET``
+    constants, so the agent's veto reads the same column.
     """
     feats = np.zeros((N_ACTIONS, N_SEARCH_FEATURES), dtype=np.float32)
     legal = [v for v in values if v is not None]
@@ -389,13 +390,11 @@ def _search_features(values):
         if v is None:
             continue
         is_best = abs(v - best) < 1e-6
-        feats[i] = [
-            max((v - best) / Lookahead.FOOD, -3.0),
-            float(is_best),
-            float(is_best and not first_found),
-            float(v < Lookahead.DEATH / 2),
-            float(v > Lookahead.WIN / 2),
-        ]
+        feats[i, REGRET_OFFSET] = max((v - best) / Lookahead.FOOD, -3.0)
+        feats[i, IS_BEST_OFFSET] = float(is_best)
+        feats[i, FIRST_BEST_OFFSET] = float(is_best and not first_found)
+        feats[i, LOSES_OFFSET] = float(v < Lookahead.DEATH / 2)
+        feats[i, WINS_OFFSET] = float(v > Lookahead.WIN / 2)
         first_found = first_found or is_best
     return feats
 
@@ -431,9 +430,9 @@ def _hand_features(walls, walls_key, food, food_cells, ghosts, headings,
     """Hand-made features of each move (N_ACTIONS x N_HAND_FEATURES).
 
     * Food: does the move eat, how close does it bring Pacman to food,
-      how much food lies nearby (counts within 3 and 8 steps, and the
-      mean of 1 / (distance + 1) over the food, which favours big
-      clusters).
+      how much food lies nearby (fraction of the remaining food within
+      3 and within 8 steps, and the mean of 1 / (distance + 1) over the
+      food, which favours big clusters).
     * Ghost danger with maze distances: distance from the nearest and
       the farthest ghost to the new cell (ghosts move right after
       Pacman: 0 means walking into a ghost, 1 means a ghost can catch
