@@ -1,26 +1,16 @@
 """Training: validation on unseen mazes, then final training on all data.
 
-Run with `uv run python train.py` (about 3 minutes on CPU).
+Run with `uv run python train.py` (about 15 minutes on CPU).
 """
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from architecture import PacmanNetwork
-from data import PacmanDataset
+from architecture import N_MODELS, PacmanNetwork
+from data import MIRROR_ACTIONS, PacmanDataset, mirror
 
 SEED = 42
-
-# Left-right mirror: East and West swap, in the ghost-heading channels
-# (5 <-> 6) and in the labels (2 <-> 3).
-MIRROR_CHANNELS = [0, 1, 2, 3, 4, 6, 5]
-MIRROR_ACTIONS = torch.tensor([0, 1, 3, 2])
-
-
-def mirror(x, y):
-    """Mirror a batch of views (B, C, W, H) and their labels."""
-    return x.flip(2)[:, MIRROR_CHANNELS], MIRROR_ACTIONS[y]
 
 
 class Pipeline(nn.Module):
@@ -82,7 +72,7 @@ class Pipeline(nn.Module):
             for xb, yb in loader:
                 xb = xb.float()
                 flip = torch.rand(len(yb)) < 0.5
-                xb[flip], yb[flip] = mirror(xb[flip], yb[flip])
+                xb[flip], yb[flip] = mirror(xb[flip]), MIRROR_ACTIONS[yb[flip]]
 
                 loss = self.criterion(model(xb), yb)
                 optimizer.zero_grad()
@@ -95,18 +85,27 @@ class Pipeline(nn.Module):
                 message += f" | val acc {self.accuracy(model, val_idx):.4f}"
             print(message, flush=True)
 
+    def fit_ensemble(self, train_idx, val_idx=None):
+        """Fresh ensemble; each CNN trained on its own (different
+        initialisation and batch order)."""
+        torch.manual_seed(SEED)
+        model = PacmanNetwork()
+        for i, net in enumerate(model.members, 1):
+            print(f"CNN {i}/{N_MODELS}")
+            self.fit(net, train_idx, val_idx)
+        return model
+
     def train(self):
         print("Beginning of the training of your network...")
 
         # 1. Estimate generalisation on held-out mazes.
         train_idx, val_idx = self.split_by_maze()
         print(f"{len(train_idx)} train / {len(val_idx)} validation states")
-        self.fit(self.model, train_idx, val_idx)
+        model = self.fit_ensemble(train_idx, val_idx)
+        print(f"ensemble val acc {self.accuracy(model, val_idx):.4f}")
 
         # 2. Final model: same recipe, trained on all the data.
-        torch.manual_seed(SEED)
-        self.model = PacmanNetwork()
-        self.fit(self.model, torch.arange(len(self.dataset)))
+        self.model = self.fit_ensemble(torch.arange(len(self.dataset)))
 
         torch.save(self.model.state_dict(), "pacman_model.pth")
         print("Model saved !")
