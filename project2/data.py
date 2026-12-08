@@ -65,6 +65,19 @@ def state_to_tensor(state):
     return torch.from_numpy(view)
 
 
+# Left-right mirror: East and West swap, in the ghost-heading channels
+# (5 <-> 6) and in the move order (2 <-> 3).
+MIRROR_CHANNELS = [0, 1, 2, 3, 4, 6, 5]
+MIRROR_ACTIONS = torch.tensor([0, 1, 3, 2])
+
+
+def mirror(x):
+    """Left-right mirror of a batch of views (B, C, W, H). Moves follow
+    with MIRROR_ACTIONS (labels: MIRROR_ACTIONS[y], outputs:
+    out[:, MIRROR_ACTIONS])."""
+    return x.flip(2)[:, MIRROR_CHANNELS]
+
+
 def legal_mask(x):
     """(B, 4) boolean mask: True where the neighbouring cell is no wall."""
     return torch.stack([x[:, WALL, i, j] < 0.5 for i, j in NEIGHBOURS],
