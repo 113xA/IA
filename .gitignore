@@ -26,3 +26,6 @@ Thumbs.db
 
 # Annotated study copies (not submitted)
 project2/annotated/
+
+# Gradescope upload copies (generated, not versioned)
+project2/submission/
