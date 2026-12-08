@@ -2,7 +2,7 @@ import pickle
 import torch
 import pandas as pd
 
-from data import state_to_tensor
+from data import ACTIONS, state_to_tensor
 from architecture import PacmanNetwork
 
 
@@ -31,11 +31,9 @@ class SubmissionWriter:
         !!! Your predicted actions should follow the same order
         as the test set provided.
         """
-        actions = []
-        for state in self.test_set:
-            x = state_to_tensor(state).unsqueeze(0)
-            # Your code here
-        return actions
+        x = torch.stack([state_to_tensor(s) for s in self.test_set])
+        with torch.no_grad():
+            return [ACTIONS[i] for i in self.model(x).argmax(dim=1)]
 
     def write_csv(self, actions, file_name="submission"):
         """

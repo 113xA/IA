@@ -1,6 +1,8 @@
+import torch
+
 from pacman_module.game import Agent
 
-from data import state_to_tensor
+from data import ACTIONS, state_to_tensor
 
 
 class PacmanAgent(Agent):
@@ -23,6 +25,8 @@ class PacmanAgent(Agent):
         Arguments:
             state: a GameState object
         """
-        x = state_to_tensor(state).unsqueeze(0)
-        # Your code here
-        return  # ...
+        x = state_to_tensor(state).unsqueeze(0)  # batch of one state
+        with torch.no_grad():
+            # Moves into a wall are masked by the network, so the argmax
+            # is always a legal move.
+            return ACTIONS[self.model(x).argmax().item()]
