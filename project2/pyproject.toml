@@ -36,3 +36,6 @@ torchvision = [
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
+
+[tool.pyright]
+typeCheckingMode = "standard"
